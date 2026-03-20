@@ -1,0 +1,300 @@
+---
+- name: Setup LEMP + WordPress
+  hosts: webserver
+  become: yes
+
+  vars:
+    username: avanthika
+    webroot: /home/avanthika/wordpress/public
+    db_name: wordpress
+    db_user: wpuser
+    db_pass: wppassword
+
+  tasks:
+
+  # ---------------- INSTALL PACKAGES ----------------
+  - name: Install required packages
+    dnf:
+      name:
+        - nginx
+        - mariadb-server
+        - php
+        - php-fpm
+        - php-mysqlnd
+        - php-cli
+        - php-gd
+        - php-curl
+        - php-xml
+        - php-mbstring
+        - unzip
+        - wget
+        - python3-PyMySQL
+      state: present
+
+  # ---------------- START SERVICES ----------------
+  - name: Start and enable services
+    service:
+      name: "{{ item }}"
+      state: started
+      enabled: yes
+    loop:
+      - nginx
+      - mariadb
+      - php-fpm
+
+  # ---------------- SSH + SFTP CONFIG ----------------
+  - name: Enable SSH password authentication (main config)
+    lineinfile:
+       path: /etc/ssh/sshd_config
+       regexp: '^PasswordAuthentication'
+       line: 'PasswordAuthentication yes'
+       create: yes
+
+  - name: Fix cloud-init SSH config (override file)
+    lineinfile:
+       path: /etc/ssh/sshd_config.d/50-cloud-init.conf
+       regexp: '^PasswordAuthentication'
+       line: 'PasswordAuthentication yes'
+       create: yes
+
+  - name: Ensure SFTP subsystem
+    lineinfile:
+       path: /etc/ssh/sshd_config
+       regexp: '^Subsystem sftp'
+       line: 'Subsystem sftp internal-sftp'
+
+  - name: Restart SSH service
+    service:
+       name: sshd
+       state: restarted
+
+  # ---------------- USER + DIRECTORY ----------------
+  - name: Create user with password
+    user:
+      name: "{{ username }}"
+      password: "{{ 'Avanthika@123' | password_hash('sha512') }}"
+      shell: /bin/bash
+
+  - name: Create webroot directory
+    file:
+      path: "{{ webroot }}"
+      state: directory
+      owner: "{{ username }}"
+      group: nginx
+      mode: '0755'
+      recurse: yes
+
+  - name: Fix home directory permissions
+    file:
+      path: /home/avanthika
+      state: directory
+      mode: '0755'
+
+  # ---------------- SELINUX FIX ----------------
+  - name: Allow nginx to read user home
+    command: setsebool -P httpd_read_user_content 1
+
+  - name: Set SELinux context
+    command: chcon -R -t httpd_sys_content_t /home/avanthika
+
+  # ---------------- PHP CONFIG ----------------
+  - name: Configure PHP-FPM user
+    lineinfile:
+      path: /etc/php-fpm.d/www.conf
+      regexp: '^user ='
+      line: 'user = nginx'
+
+  - name: Configure PHP-FPM group
+    lineinfile:
+      path: /etc/php-fpm.d/www.conf
+      regexp: '^group ='
+      line: 'group = nginx'
+
+  - name: Restart PHP-FPM
+    service:
+      name: php-fpm
+      state: restarted
+
+  # ---------------- NGINX CONFIG ----------------
+  - name: Configure nginx
+    copy:
+     dest: /etc/nginx/conf.d/custom.conf
+     content: |
+      server {
+          listen 80;
+          server_name avanthiee.duckdns.org www.avanthiee.duckdns.org;
+
+          root {{ webroot }};
+          index index.php index.html;
+
+          location / {
+              try_files $uri $uri/ /index.php?$args;
+          }
+
+          location /phpmyadmin {
+              alias {{ webroot }}/phpmyadmin;
+              index index.php;
+          }
+
+          location ~ \.php$ {
+              fastcgi_pass unix:/run/php-fpm/www.sock;
+              fastcgi_index index.php;
+              include fastcgi_params;
+              fastcgi_param SCRIPT_FILENAME $request_filename;
+          }
+         }
+
+  - name: Remove default nginx page
+    file:
+     path: /usr/share/nginx/html/index.html
+     state: absent
+
+  # ---------------- WORDPRESS INSTALL ----------------
+  - name: Download WordPress
+    get_url:
+      url: https://wordpress.org/latest.tar.gz
+      dest: /tmp/wordpress.tar.gz
+
+  - name: Extract WordPress
+    unarchive:
+      src: /tmp/wordpress.tar.gz
+      dest: /tmp
+      remote_src: yes
+
+  - name: Copy WordPress files
+    shell: cp -r /tmp/wordpress/* {{ webroot }}/
+
+  - name: Set ownership to nginx
+    file:
+      path: "{{ webroot }}"
+      owner: nginx
+      group: nginx
+      recurse: yes
+
+  - name: Set directory permissions
+    file:
+      path: "{{ webroot }}"
+      mode: '0775'
+      recurse: yes
+
+  - name: Allow nginx to write content (SELinux)
+    command: setsebool -P httpd_unified 1
+
+  - name: Set SELinux context for webroot
+    command: chcon -R -t httpd_sys_rw_content_t "{{ webroot }}"
+
+  - name: Set WordPress permissions
+    file:
+      path: "{{ webroot }}"
+      owner: "{{ username }}"
+      group: nginx
+      recurse: yes
+
+  # ---------------- DATABASE SETUP ----------------
+  - name: Install MySQL collection (handled on control node manually)
+    debug:
+      msg: "Ensure community.mysql collection is installed on control node"
+
+  - name: Create WordPress database
+    community.mysql.mysql_db:
+      name: "{{ db_name }}"
+      state: present
+      login_unix_socket: /var/lib/mysql/mysql.sock
+
+  - name: Create WordPress DB user
+    community.mysql.mysql_user:
+      name: "{{ db_user }}"
+      password: "{{ db_pass }}"
+      priv: "{{ db_name }}.*:ALL"
+      state: present
+      login_unix_socket: /var/lib/mysql/mysql.sock
+
+  # ---------------- PHPMYADMIN SETUP ----------------
+  - name: Download phpMyAdmin
+    get_url:
+       url: https://www.phpmyadmin.net/downloads/phpMyAdmin-latest-all-languages.tar.gz
+       dest: /tmp/phpmyadmin.tar.gz
+
+  - name: Remove old phpMyAdmin directory
+    file:
+      path: "{{ webroot }}/phpmyadmin"
+      state: absent
+
+  - name: Extract phpMyAdmin directly into webroot
+    unarchive:
+      src: /tmp/phpmyadmin.tar.gz
+      dest: "{{ webroot }}"
+      remote_src: yes
+
+  - name: Rename extracted phpMyAdmin directory
+    shell: |
+      cd {{ webroot }}
+      mv phpMyAdmin-* phpmyadmin
+    args:
+      executable: /bin/bash
+
+  # ---------------- FIX PHP SESSION ISSUE ----------------
+  - name: Set correct permissions for PHP session directory
+    file:
+      path: /var/lib/php/session
+      owner: nginx
+      group: nginx
+      mode: '0775'
+
+  - name: Fix SELinux for PHP sessions
+    command: chcon -R -t httpd_var_run_t /var/lib/php/session
+
+  # ---------------- SSL SETUP (AUTOMATED) ----------------
+  - name: Install pip (if not present)
+    dnf:
+     name: python3-pip
+     state: present
+
+  - name: Install certbot and nginx plugin
+    pip:
+     name:
+       - certbot
+       - certbot-nginx
+     executable: pip3
+
+  - name: Create certbot symlink
+    file:
+     src: /usr/local/bin/certbot
+     dest: /usr/bin/certbot
+     state: link
+
+  - name: Ensure nginx is running
+    service:
+     name: nginx
+     state: started
+     enabled: yes
+
+  - name: Generate SSL and configure nginx automatically
+    command: >
+     certbot --nginx
+     -d avanthiee.duckdns.org
+     -d www.avanthiee.duckdns.org
+     --non-interactive
+     --agree-tos
+     -m avanthie.dnair@gmail.com
+     --redirect
+    args:
+     creates: /etc/letsencrypt/live/avanthiee.duckdns.org/fullchain.pem
+
+  - name: Setup auto-renewal cron
+    cron:
+     name: "Certbot Auto Renewal"
+     job: "certbot renew --quiet"
+     minute: "0"
+     hour: "3"
+
+  # ---------------- FINAL RESTART ----------------
+  - name: Restart nginx
+    service:
+      name: nginx
+      state: restarted
+
+  - name: Restart php-fpm
+    service:
+      name: php-fpm
+      state: restarted

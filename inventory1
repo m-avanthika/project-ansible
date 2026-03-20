@@ -1,0 +1,2 @@
+[webserver]
+13.201.65.254 ansible_user=ec2-user 
